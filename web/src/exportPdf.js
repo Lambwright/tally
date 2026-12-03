@@ -27,6 +27,21 @@ const safe = (s) =>
 const fmt = (n) => (n === null || n === undefined || n === "" || Number.isNaN(Number(n)) ? "-" : `$${Number(n).toFixed(2)}`);
 const dateText = (d) => (d ? String(d).slice(0, 10) : "-");
 
+// The heading over a page that holds several receipts (one photo or scan of a handful of stubs). The line numbers
+// go first so a long list of vendors can be cut off without losing them.
+function sharedCaption(rs, lines) {
+  const rows = lines.filter((l) => rs.some((r) => r.id === l.receipt_id)).map((l) => l.row_index).sort((a, b) => a - b);
+  const vendors = new Map();
+  for (const r of rs) vendors.set(r.vendor || "Receipt", (vendors.get(r.vendor || "Receipt") || 0) + 1);
+  const total = rs.every((r) => r.gross != null) ? rs.reduce((a, r) => a + Math.round(Number(r.gross) * 100), 0) / 100 : null;
+  return [
+    `${rs.length} receipts`,
+    rows.length ? `line${rows.length === 1 ? "" : "s"} ${rows.join(", ")}` : null,
+    total === null ? null : fmt(total),
+    [...vendors].map(([v, n]) => (n > 1 ? `${v} (x${n})` : v)).join(", "),
+  ].filter(Boolean).join("  -  ");
+}
+
 function wrap(text, font, size, maxWidth) {
   const out = [];
   for (const para of safe(text).split("\n")) {
@@ -201,7 +216,10 @@ export async function buildExpensePdf({ sub, lines, receipts, labels, getFile })
     attachments.push({ r, caption: `${r.vendor || "Receipt"}${r.note ? ` (${r.note})` : ""}${r.gross != null ? `  ${fmt(r.gross)}` : ""}${rows.length ? `  -  line ${rows.join(", ")}` : ""}` });
   }
 
+  // Several receipt rows can point at the same file (a photo or scan of five stubs is five receipts), so each
+  // image, and each page of a PDF, goes into the package only the first time something asks for it.
   const pdfCache = new Map();
+  const addedPages = new Map(); // r2_key -> page indexes already in the package
   for (const { r, caption } of attachments) {
     const file = await getFile(r.r2_key).catch(() => null);
     if (!file) continue;
@@ -212,20 +230,29 @@ export async function buildExpensePdf({ sub, lines, receipts, labels, getFile })
       const total = src.getPageCount();
       const from = Math.max(1, Math.min(r.page_start || 1, total));
       const to = Math.max(from, Math.min(r.page_end || total, total));
+      const added = addedPages.get(r.r2_key) || new Set();
+      addedPages.set(r.r2_key, added);
       const idx = [];
-      for (let i = from - 1; i < to; i++) idx.push(i);
+      for (let i = from - 1; i < to; i++) if (!added.has(i)) idx.push(i);
+      if (!idx.length) continue;
+      idx.forEach((i) => added.add(i));
       const copied = await doc.copyPages(src, idx);
-      copied.forEach((p, i) => {
+      copied.forEach((p, n) => {
         doc.addPage(p);
+        const page = idx[n] + 1;
+        const onPage = receipts.filter((x) => x.kind === "receipt" && x.r2_key === r.r2_key && page >= (x.page_start || 1) && page <= (x.page_end || total));
         const { width } = p.getSize();
-        const label = safe(`${caption}${copied.length > 1 ? `  (page ${i + 1} of ${copied.length})` : ""}`);
+        const text = onPage.length > 1 && r.kind !== "form"
+          ? sharedCaption(onPage, lines)
+          : `${caption}${to > from ? `  (page ${page - from + 1} of ${to - from + 1})` : ""}`;
+        const label = safe(text).slice(0, 150);
         p.drawText(label, { x: Math.max(12, (width - font.widthOfTextAtSize(label, 7)) / 2), y: 8, size: 7, font, color: MUTED });
       });
     } else {
       if (used.has(r.r2_key)) continue; // a photo of several receipts is added once
       used.add(r.r2_key);
       const sameFile = receipts.filter((x) => x.r2_key === r.r2_key);
-      const cap = sameFile.length > 1 ? sameFile.map((x) => x.vendor || "Receipt").join(", ") : caption;
+      const cap = sameFile.length > 1 ? sharedCaption(sameFile, lines) : caption;
       let img;
       try {
         const isPng = (file.type || "").includes("png");

@@ -247,7 +247,8 @@ The Super Admin is whoever HELM marks (`isSuperAdmin` / `jobRole`); nobody is na
 
 **Export PDF** (approved expenses; reviewers and the creator): one PDF with the Employee Expense Form (the real one, or the
 one TALLY drew, authorized) followed by every receipt (an image per page; a receipt that is some pages of a PDF
-brings just those pages). TALLY's own summary page is only drawn for an expense that has no form at all.
+brings just those pages). A photo or page holding several receipts goes in once, captioned with every line it
+backs. TALLY's own summary page is only drawn for an expense that has no form at all.
 Built in the browser, `web/src/exportPdf.js`.
 
 ## The Employee Expense Form (2026-10-22)
