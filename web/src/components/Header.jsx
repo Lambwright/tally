@@ -10,6 +10,7 @@ const APP_LINKS = [
   { name: "HANDOFF", url: "https://lambwright.github.io/handoff/" },
   { name: "LEDGER", url: "https://lambwright.github.io/ledger/" },
   { name: "CRM", url: "https://lambwright.github.io/crm/" },
+  { name: "SURVEY", url: "https://lambwright.github.io/survey/" }, // KPS walk-in cooler/freezer site surveys
 ];
 const HELM_URL = "https://lambwright.github.io/helm/"; // the same page; auth-worker says what to call it (user.helmName)
 const CURRENT_APP = "TALLY";
