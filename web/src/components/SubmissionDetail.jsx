@@ -220,7 +220,11 @@ export default function SubmissionDetail({ id, onClose, onChanged, me }) {
     const tick = setInterval(() => setParseNow(Date.now()), 1000);
     return () => { clearInterval(poll); clearInterval(tick); };
   }, [isParsing, load]);
-  const lines = data?.line_items || [];
+  // Numbered by where each line sits in the table, so "line 3" in a dropdown or on an attachment is the third row.
+  const lines = (data?.line_items || []).map((l, i) => ({ ...l, row_index: i + 1 }));
+  // Deleted lines, shown greyed out under the live ones. A re-parse rebuilds the lines, so it starts the list over.
+  const deletedLines = (data?.submission?.history || []).reduce(
+    (list, e) => (e.type === "reparse" ? [] : e.type === "line_deleted" && e.line ? [...list, e] : list), []);
   const receipts = data?.receipts || [];
   // Submit Expense replaces Approve for the person who made the expense: a draft, or one sent back to them.
   const isCreator = !!sub && !!me?.username && String(sub.created_by || "").toLowerCase() === String(me.username).toLowerCase();
@@ -728,6 +732,7 @@ export default function SubmissionDetail({ id, onClose, onChanged, me }) {
                         <input type="checkbox" checked={selectedLineIds.has(l.id)}
                           onChange={() => toggleLineSelected(l.id)} aria-label={`Select line ${l.row_index ?? ""}`} />
                       )}
+                      <div className="line-no">{l.row_index}</div>
                     </td>
                     <td>
                       <input type="date" defaultValue={dateOnly(l.line_date)} disabled={!actionable}
@@ -841,6 +846,18 @@ export default function SubmissionDetail({ id, onClose, onChanged, me }) {
               {lines.length === 0 && (
                 <tr><td colSpan={11} className="row-secondary" style={{ padding: 12 }}>No lines yet — add one below.</td></tr>
               )}
+              {deletedLines.map((e, i) => (
+                <tr key={`deleted-${i}`} className="line-deleted">
+                  <td />
+                  <td>{dateOnly(e.line.line_date)}</td>
+                  <td>{e.line.description}</td>
+                  <td>{String(e.line.category || "").replace("_", " ")}</td>
+                  <td>{money(e.line.gross_amount)}</td>
+                  <td>{receiptById[e.line.receipt_id] ? `${receiptById[e.line.receipt_id].vendor || "receipt"} · ${money(receiptById[e.line.receipt_id].gross)}` : ""}</td>
+                  <td>{money(e.line.net_amount)}</td>
+                  <td colSpan={4}>Deleted by {e.by} · {new Date(e.at).toLocaleDateString()}</td>
+                </tr>
+              ))}
               {lines.length > 0 && (
                 <tr className="lines-total-row">
                   <td colSpan={4}>Total · {lines.length} line{lines.length === 1 ? "" : "s"}</td>

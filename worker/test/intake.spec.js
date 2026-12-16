@@ -226,6 +226,11 @@ describe("deriveLineNet", () => {
     expect(d.tax_source).toBe("fallback_table");
     expect(d.net).toBeCloseTo(100, 1);
   });
+  it("line amount corrected away from the receipt's: net follows the line", () => {
+    const receipt = { gross: 28, subtotal: 24.78, tax_json: [{ label: "HST", amount: 3.22 }] };
+    const d = deriveLineNet({ is_flat_claim: false, gross_amount: 20, category: "parking" }, receipt, "ON");
+    expect(d).toEqual({ net: 17.7, tax: 2.3, tax_source: "fallback_table" });
+  });
   it("receipt unreadable + no province: net null", () => {
     const d = deriveLineNet({ is_flat_claim: false, gross_amount: 50 }, { gross: null, subtotal: null, tax_json: [] }, null);
     expect(d).toEqual({ net: null, tax: null, tax_source: "none" });
@@ -243,9 +248,9 @@ describe("deriveLineNet", () => {
     expect(parkingLine.tax_source).toBe("fallback_table");
     expect(gasLine.net).toBeLessThan(66.5);
     expect(parkingLine.net).toBeLessThan(16.81);
-    // Not shared -> the old (wrong) behaviour of applying the whole receipt to one line.
-    const solo = deriveLineNet({ is_flat_claim: false, gross_amount: 66.5 }, receipt, "ON", { shared: false });
-    expect(solo.net).toBe(72.5);
+    // Even as the only line on it, a claim smaller than the receipt never takes the whole receipt's net.
+    const solo = deriveLineNet({ is_flat_claim: false, gross_amount: 66.5, category: "fuel" }, receipt, "ON", { shared: false });
+    expect(solo.net).toBeCloseTo(58.85, 2);
   });
 });
 

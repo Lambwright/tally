@@ -329,6 +329,9 @@ body {
 .col-resizer:hover::after { background: var(--orange); width: 2px; left: 3px; }
 .lines-table input:focus, .lines-table select:focus { outline: none; border-color: var(--orange); }
 .lines-table tr.row-busy { opacity: 0.5; }
+.line-no { color: var(--text-tertiary); font-size: 10px; margin-top: 4px; text-align: center; }
+.lines-table tr.line-deleted td { color: var(--text-tertiary); background: rgba(128, 128, 128, 0.08); padding: 7px 8px 7px 16px; text-decoration: line-through; }
+.lines-table tr.line-deleted td:last-child { text-decoration: none; font-size: 10px; }
 /* grand totals under the Gross and Net columns */
 .lines-table tr.lines-total-row td {
   font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600; color: var(--text-primary);

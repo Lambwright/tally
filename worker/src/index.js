@@ -427,6 +427,8 @@ Rules:
 - Separate invoices/receipts inside one file are SEPARATE receipts entries, each with its own subtotal, tax and total.
 - Form rows: one line_item per row the employee filled in — the amount is in exactly one of the six category columns (Parking $, Materials $, Fuel $, Mileage (KM), Per Diem $, Other $). IGNORE the "For Office Use Only" block (Subtotal / Net Total / Expense Total) and the "Authorized By" / "Date Authorized" fields.
 - No form among the files: "form" is null.
+- A receipt is never dated after today. Parking stubs' stamps usually print year, month, day: "26DEC08" is 2026-12-08, not the 26th. If the day itself is smudged, overprinted or missing, "date" is null: never put the year or another number in its place.
+- A handwritten amount you are not certain of (0 / 6 / 8, 1 / 7): give your best reading and set "confidence" below 0.6.
 - If a receipt is unreadable, still include its entry with nulls and confidence 0.`;
 
 // Used when the files had to be read in several calls: the receipts are already read,
@@ -542,7 +544,7 @@ async function readAttachments(env, atts, onProgress = null) {
       content.push({ type: "text", text: `FILE ${i}:` });
       content.push(attBlock(a));
     });
-    content.push({ type: "text", text: READ_PROMPT });
+    content.push({ type: "text", text: `Today is ${torontoDate()}.\n\n${READ_PROMPT}` });
     return callClaude(env, content).then((r) => {
       batchesDone += 1;
       if (onProgress) Promise.resolve(onProgress({ phase: "reading", done: batchesDone, total: batches.length })).catch(() => {});
@@ -1638,6 +1640,9 @@ function matchLinesToReceipts(lines, receipts, claudeMatches = []) {
 // In that case the receipt's single parsed gross/subtotal/tax is a COMBINED
 // total across lines — applying it to this line too would double-count it.
 // Fall back to the province rate on THIS line's own claimed amount instead.
+// The same applies when the line's amount differs from the receipt's (a misread
+// total that was corrected on the line, or only part of the receipt claimed).
+const amountsDiffer = (a, b) => money(a) !== null && money(b) !== null && Math.abs(money(a) - money(b)) > 0.02;
 function deriveLineNet(line, receipt, province, { shared = false } = {}) {
   if (line.is_flat_claim) {
     const g = money(line.gross_amount);
@@ -1659,10 +1664,11 @@ function deriveLineNet(line, receipt, province, { shared = false } = {}) {
 
   const taxLines = receipt.tax_json || receipt.tax_lines;
   const taxRead = sumTaxLines(taxLines);
-  const rGross = shared ? money(line.gross_amount) : money(receipt.gross) ?? money(line.gross_amount);
-  const rSub = shared ? null : money(receipt.subtotal);
+  const ownAmount = shared || amountsDiffer(line.gross_amount, receipt.gross);
+  const rGross = ownAmount ? money(line.gross_amount) : money(receipt.gross) ?? money(line.gross_amount);
+  const rSub = ownAmount ? null : money(receipt.subtotal);
 
-  if (!shared && Array.isArray(taxLines) && taxLines.length > 0 && taxRead > 0) {
+  if (!ownAmount && Array.isArray(taxLines) && taxLines.length > 0 && taxRead > 0) {
     const net = rSub != null ? rSub : rGross != null ? round2(rGross - taxRead) : null;
     return { net, tax: taxRead, tax_source: "read" };
   }
@@ -1724,7 +1730,9 @@ function computeLineFlags(line, receipt, formProvince, project, { shared = false
     if (line.tax_source === "fallback_table") {
       add("tax_estimated", "high", shared
         ? "Net is a province-rate estimate — can't isolate this line's tax from a receipt shared with another line."
-        : "Net is a province-rate estimate — the receipt didn't itemize tax.");
+        : amountsDiffer(line.gross_amount, receipt?.gross)
+          ? "Net is a province-rate estimate — this line's amount differs from the receipt's."
+          : "Net is a province-rate estimate — the receipt didn't itemize tax.");
     }
     if (line.tax_source === "none") add("tax_unknown", "high", "Receipt matched but no tax figure could be read.");
   }
@@ -2006,7 +2014,7 @@ async function parseSubmission(env, sql, submissionId, { files }) {
       const base = key && rowByKey.get(key);
       if (!base || base.kind === "form") continue; // a receipt "found" in the form file or a file that doesn't exist: ignore
       const vals = {
-        vendor: c.vendor || null, date: c.date || null, subtotal: money(c.subtotal), gross: money(c.gross),
+        vendor: c.vendor || null, date: /^\d{4}-\d{2}-\d{2}$/.test(c.date) && c.date <= torontoDate() ? c.date : null, subtotal: money(c.subtotal), gross: money(c.gross),
         tax: c.tax_lines ? JSON.stringify(c.tax_lines) : null, currency: c.currency || "CAD",
         conf: Number.isFinite(Number(c.confidence)) ? Number(c.confidence) : null, note: c.label ? String(c.label).slice(0, 200) : null,
         ...pageRange(c.pages),
@@ -2496,7 +2504,7 @@ async function handleLinePatch(subId, lineId, request, sql, user) {
 }
 
 async function handleLineDelete(subId, lineId, sql, user) {
-  const [line] = await sql`select receipt_id from line_items where id = ${lineId} and submission_id = ${subId}`;
+  const [line] = await sql`select * from line_items where id = ${lineId} and submission_id = ${subId}`;
   const rows = await sql`delete from line_items where id = ${lineId} and submission_id = ${subId} returning id`;
   if (!rows.length) return json({ error: "not_found" }, 404);
   if (line?.receipt_id) {
@@ -2504,7 +2512,18 @@ async function handleLineDelete(subId, lineId, sql, user) {
     const project = await projectForSubmission(sub, sql);
     await resyncLinesForReceipt(sql, subId, line.receipt_id, sub.province, project); // may un-share it
   }
-  await bumpForm(sql, subId, historyEvent("line_deleted", `${user.username} deleted a line`));
+  // Close the gap, so "line 3" keeps meaning the third line.
+  await sql`
+    update line_items l set row_index = n.n
+      from (select id, row_number() over (order by row_index asc nulls last, created_at asc)::int as n
+              from line_items where submission_id = ${subId}) n
+     where l.id = n.id and l.row_index is distinct from n.n`;
+  // What was on the line stays in the history, so the review page can show it greyed out.
+  const { line_date, description, category, gross_amount, net_amount, receipt_id } = line || {};
+  await bumpForm(sql, subId, historyEvent("line_deleted", `${user.username} deleted line ${line?.row_index ?? "?"}`, {
+    by: user.username,
+    line: { line_date, description, category, gross_amount, net_amount, receipt_id },
+  }));
   const form_flags = await recomputeFormFlags(sql, subId);
   return json({ deleted: true, form_flags });
 }
