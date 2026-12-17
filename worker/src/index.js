@@ -2291,10 +2291,13 @@ async function handleSubmissionPatch(subId, request, sql, user, submitterOnly = 
     }
     throw e;
   }
+  // A cost code is a line in ONE project's budget, so moving the expense to another project clears them.
+  const moved = reResolve && String(proj.procore_id ?? "") !== String(sub.project_procore_id ?? "");
   if (reResolve) {
     await sql`update line_items set project_number = ${nextProjNum}, project_procore_id = ${proj.procore_id}, updated_at = now() where submission_id = ${subId}`;
   }
-  await bumpForm(sql, subId, historyEvent("submission_edited", `${user.username} edited the form header`));
+  if (moved) await sql`update line_items set cost_code = '' where submission_id = ${subId}`;
+  await bumpForm(sql, subId, historyEvent("submission_edited", `${user.username} edited the form header${moved ? " and changed the project, so the cost codes were cleared" : ""}`));
   const form_flags = await recomputeFormFlags(sql, subId);
   return json({ submission: row, form_flags });
 }
@@ -2692,9 +2695,10 @@ function dateFromExpenseId(id) {
   return dd >= 1 && dd <= 31 && mm >= 1 && mm <= 12 ? `20${m[3]}-${m[2]}-${m[1]}` : null;
 }
 
-async function writeExpenseForm(env, sql, sub, lines, { authorizedBy = null, authorizedDate = null } = {}) {
+async function writeExpenseForm(env, sql, sub, lines, { authorizedBy = null, authorizedDate = null, replace = false } = {}) {
   const forms = await sql`select * from receipts where submission_id = ${sub.id} and kind = 'form'`;
-  if (forms.some((f) => f.note !== GENERATED_FORM_NOTE)) return { kept: true };
+  // replace: a reviewer asked for TALLY's form in place of the one that was attached
+  if (!replace && forms.some((f) => f.note !== GENERATED_FORM_NOTE)) return { kept: true };
   // The form's date is the day it was made (the same day as its Expense ID), also when it is redrawn at approval.
   const formDate = dateFromExpenseId(sub.expense_id) || (sub.submitted_for_review_at ? torontoDate(new Date(sub.submitted_for_review_at)) : torontoDate());
   let bytes;
@@ -2711,8 +2715,10 @@ async function writeExpenseForm(env, sql, sub, lines, { authorizedBy = null, aut
   const key = `${crypto.randomUUID()}/Employee Expense Form - ${sub.expense_id}.pdf`;
   await env.RECEIPTS.put(key, bytes, { httpMetadata: { contentType: "application/pdf" } });
   for (const f of forms) {
-    await env.RECEIPTS.delete(f.r2_key).catch(() => {});
     await sql`delete from receipts where id = ${f.id}`;
+    // a PDF holding the form AND receipts is still the receipts' file
+    const [stillUsed] = await sql`select 1 as x from receipts where submission_id = ${sub.id} and r2_key = ${f.r2_key} limit 1`;
+    if (!stillUsed) await env.RECEIPTS.delete(f.r2_key).catch(() => {});
   }
   await sql`insert into receipts (submission_id, r2_key, kind, note) values (${sub.id}, ${key}, 'form', ${GENERATED_FORM_NOTE})`;
   return { generated: true, key };
@@ -2772,15 +2778,22 @@ function canApprovePortalExpense(user) {
 }
 
 // POST /submissions/:id/redraw-form — draw the expense's Employee Expense Form again from its current lines. For an
-// expense made before the real-form change (or after its lines were fixed). Only a form TALLY drew is replaced: the
-// real one that came in by email, or one somebody attached, is left alone. An approved expense keeps its Authorized
-// By / Date Authorized. (The copy already attached to a Procore Direct Cost is not touched.)
+// expense made before the real-form change (or after its lines were fixed). A form that came in by email, or one
+// somebody attached, is only replaced when the reviewer says so ({ replace: true }), and only before the expense is
+// approved or rejected. An approved expense keeps its Authorized By / Date Authorized. (The copy already attached to
+// a Procore Direct Cost is not touched.)
 async function handleRedrawForm(subId, request, env, sql, user) {
   const [sub] = await sql`select * from submissions where id = ${subId}`;
   if (!sub) return json({ error: "not_found" }, 404);
+  const body = await parseBody(request).catch(() => ({}));
   const forms = await sql`select note from receipts where submission_id = ${subId} and kind = 'form'`;
-  if (forms.some((f) => f.note !== GENERATED_FORM_NOTE)) {
-    return json({ error: "form_not_ours", detail: "This expense has the real form that came with it, so there is nothing to redraw." }, 422);
+  const attached = forms.some((f) => f.note !== GENERATED_FORM_NOTE);
+  const replace = attached && body?.replace === true;
+  if (attached && !replace) {
+    return json({ error: "form_not_ours", detail: "This expense has the form that came with it. Replacing it has to be confirmed." }, 422);
+  }
+  if (replace && (sub.status === "approved" || sub.status === "rejected")) {
+    return json({ error: "form_closed", detail: `This expense is ${sub.status}, so the form that came with it stays.` }, 422);
   }
   const lines = await sql`select * from line_items where submission_id = ${subId} order by row_index asc nulls last, created_at asc`;
   if (!lines.length) return json({ error: "no_lines", detail: "There are no lines to put on the form." }, 422);
@@ -2799,11 +2812,13 @@ async function handleRedrawForm(subId, request, env, sql, user) {
     }
   }
   try {
-    await writeExpenseForm(env, sql, sub, lines, { authorizedBy, authorizedDate });
+    await writeExpenseForm(env, sql, sub, lines, { authorizedBy, authorizedDate, replace });
   } catch (e) {
     return json({ error: "form_failed", detail: `Couldn't redraw the form: ${e.message}` }, 500);
   }
-  await bumpForm(sql, subId, historyEvent("form_redrawn", `${user.username} redrew the Employee Expense Form`));
+  await bumpForm(sql, subId, historyEvent("form_redrawn", replace
+    ? `${user.username} replaced the attached Employee Expense Form with TALLY's`
+    : `${user.username} redrew the Employee Expense Form`));
   return json({ ok: true });
 }
 
@@ -3638,6 +3653,8 @@ export const _test = {
   handleErpLinkList,
   ERP_TYPES,
   dateFromExpenseId,
+  handleSubmissionPatch,
+  handleRedrawForm,
   viewerIdentity,
   isAboutViewer,
   handleRequestRevision,

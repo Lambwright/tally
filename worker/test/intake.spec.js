@@ -1081,3 +1081,54 @@ describe("dateFromExpenseId (a redrawn form keeps its own date)", () => {
     expect(dateFromExpenseId(null)).toBeNull();
   });
 });
+
+describe("moving an expense to another project", () => {
+  const { handleSubmissionPatch } = _test;
+  const sub = { id: "s1", expense_id: "X", employee_name: "Scot Nichols", project_number: "0000_0000_5", project_procore_id: "5", status: "needs_review" };
+  const run = async (project_number) => {
+    const writes = [];
+    const sql = async (strings, ...vals) => {
+      const text = strings.join("?");
+      writes.push(text);
+      if (text.includes("select * from submissions")) return [sub];
+      if (text.includes("from projects_cache")) return vals[0] === "0000_0000" ? [{ procore_id: "1", name: "Einbau Headquarters" }] : [{ procore_id: "5", name: "Einbau Vancouver" }];
+      if (text.includes("update submissions set\n")) return [sub];
+      return [];
+    };
+    const req = new Request("https://t.test/x", { method: "PATCH", body: JSON.stringify({ project_number }) });
+    await handleSubmissionPatch("s1", req, sql, { username: "ben@einbau.ca" });
+    return writes;
+  };
+  it("clears the cost codes, which belong to the old project's budget", async () => {
+    expect((await run("0000_0000")).some((t) => t.includes("set cost_code = ''"))).toBe(true);
+  });
+  it("leaves them alone when the project is the same one", async () => {
+    expect((await run("0000_0000_5")).some((t) => t.includes("set cost_code = ''"))).toBe(false);
+  });
+});
+
+describe("replacing the form that came with an expense", () => {
+  const { handleRedrawForm } = _test;
+  const redraw = (status, body) => {
+    const sql = async (strings) => {
+      const text = strings.join("?");
+      if (text.includes("from submissions")) return [{ id: "s1", status }];
+      if (text.includes("select note from receipts")) return [{ note: null }];
+      return [];
+    };
+    return handleRedrawForm("s1", new Request("https://t.test/x", { method: "POST", body: JSON.stringify(body) }), {}, sql, { username: "ben@einbau.ca" });
+  };
+  it("won't do it unless it's asked for", async () => {
+    const res = await redraw("needs_review", {});
+    expect(res.status).toBe(422);
+    expect((await res.json()).error).toBe("form_not_ours");
+  });
+  it("won't do it once the expense is approved", async () => {
+    const res = await redraw("approved", { replace: true });
+    expect(res.status).toBe(422);
+    expect((await res.json()).error).toBe("form_closed");
+  });
+  it("goes ahead when asked (stops at the empty line list here)", async () => {
+    expect((await (await redraw("needs_review", { replace: true })).json()).error).toBe("no_lines");
+  });
+});
